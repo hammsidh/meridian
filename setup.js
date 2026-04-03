@@ -9,6 +9,8 @@ import readline from "readline";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { getProviderDefaultBaseUrl, getProviderDefaultModel } from "./config.js";
+import { ensureCodexAuth } from "./codex-auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, "user-config.json");
@@ -276,25 +278,100 @@ const LLM_PROVIDERS = [
     keyHint: "your API key",
     modelDefault: "",
   },
+  {
+    label:   "Codex        (official Codex CLI auth)",
+    key:     "codex",
+    baseUrl: null,
+    keyHint: null,
+    modelDefault: getProviderDefaultModel("codex"),
+  },
 ];
 
 const providerChoice = await askChoice("Select LLM provider:", LLM_PROVIDERS.map((p) => ({ label: p.label, key: p.key })));
 const provider = LLM_PROVIDERS.find((p) => p.key === providerChoice.key);
+const nonCodexProviders = LLM_PROVIDERS.filter((p) => p.key !== "codex");
 
-let llmBaseUrl = provider.baseUrl;
-if (provider.key === "local" || provider.key === "custom") {
-  llmBaseUrl = await ask("Base URL", e("llmBaseUrl", provider.baseUrl || "http://localhost:1234/v1"));
+if (provider.key === "codex") {
+  const authStatus = await ensureCodexAuth({ interactive: true });
+  if (!authStatus.ready) {
+    rl.close();
+    throw new Error(authStatus.detail ? `${authStatus.message}\n${authStatus.detail}` : authStatus.message);
+  }
 }
 
-const llmApiKeyExisting = e("llmApiKey", process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || "");
-const llmApiKeyPrompt   = llmApiKeyExisting ? "*** (already set)" : (provider.keyHint || "");
-const llmApiKeyRaw      = await ask("API Key", llmApiKeyExisting ? "*** (already set)" : "");
-const llmApiKey         = llmApiKeyRaw.startsWith("***") ? llmApiKeyExisting : llmApiKeyRaw;
+let llmBaseUrl = provider.baseUrl;
+let llmApiKey = "";
+
+if (provider.key !== "codex") {
+  if (provider.key === "local" || provider.key === "custom") {
+    llmBaseUrl = await ask(
+      "Base URL",
+      e("llmBaseUrl", provider.baseUrl || getProviderDefaultBaseUrl(provider.key) || "http://localhost:1234/v1")
+    );
+  } else {
+    llmBaseUrl = provider.baseUrl || getProviderDefaultBaseUrl(provider.key);
+  }
+
+  const llmApiKeyExisting = e("llmApiKey", process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || "");
+  const llmApiKeyRaw = await ask("API Key", llmApiKeyExisting ? "*** (already set)" : "");
+  llmApiKey = llmApiKeyRaw.startsWith("***") ? llmApiKeyExisting : llmApiKeyRaw;
+}
 
 const llmModel = await ask(
   "Model name",
-  e("llmModel", process.env.LLM_MODEL || provider.modelDefault)
+  e("llmModel", process.env.LLM_MODEL || provider.modelDefault || getProviderDefaultModel(provider.key))
 );
+
+let llmFallbackProvider = "";
+let llmFallbackBaseUrl = "";
+let llmFallbackApiKey = "";
+let llmFallbackModel = "";
+
+if (provider.key === "codex") {
+  const previousProvider = existing.llmProvider && existing.llmProvider !== "codex"
+    ? existing.llmProvider
+    : null;
+  const defaultFallbackEnabled = e("llmFallbackProvider", previousProvider) ? "true" : "false";
+  const fallbackEnabledRaw = await ask(
+    "Enable fallback provider when Codex is rate-limited? (true/false)",
+    defaultFallbackEnabled
+  );
+  const fallbackEnabled = String(fallbackEnabledRaw).toLowerCase() === "true";
+
+  if (fallbackEnabled) {
+    const defaultFallbackProvider = e("llmFallbackProvider", previousProvider || "openrouter");
+    const fallbackChoice = await askChoice(
+      "Select fallback LLM provider:",
+      nonCodexProviders.map((p) => ({ label: p.label, key: p.key }))
+    );
+    const fallbackProvider = nonCodexProviders.find((p) => p.key === (fallbackChoice?.key || defaultFallbackProvider))
+      || nonCodexProviders.find((p) => p.key === defaultFallbackProvider)
+      || nonCodexProviders[0];
+
+    llmFallbackProvider = fallbackProvider.key;
+
+    if (fallbackProvider.key === "local" || fallbackProvider.key === "custom") {
+      llmFallbackBaseUrl = await ask(
+        "Fallback base URL",
+        e("llmFallbackBaseUrl", e("llmBaseUrl", fallbackProvider.baseUrl || getProviderDefaultBaseUrl(fallbackProvider.key) || "http://localhost:1234/v1"))
+      );
+    } else {
+      llmFallbackBaseUrl = fallbackProvider.baseUrl || getProviderDefaultBaseUrl(fallbackProvider.key);
+    }
+
+    const fallbackApiKeyExisting = e(
+      "llmFallbackApiKey",
+      e("llmApiKey", process.env.LLM_FALLBACK_API_KEY || process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || "")
+    );
+    const fallbackApiKeyRaw = await ask("Fallback API Key", fallbackApiKeyExisting ? "*** (already set)" : "");
+    llmFallbackApiKey = fallbackApiKeyRaw.startsWith("***") ? fallbackApiKeyExisting : fallbackApiKeyRaw;
+
+    llmFallbackModel = await ask(
+      "Fallback model name",
+      e("llmFallbackModel", e("llmModel", getProviderDefaultModel(fallbackProvider.key)))
+    );
+  }
+}
 
 const dryRun = await ask(
   "Dry run mode? (true = no real transactions)",
@@ -323,9 +400,13 @@ const userConfig = {
   managementIntervalMin,
   screeningIntervalMin,
   llmProvider: provider.key,
-  llmBaseUrl,
   llmModel,
-  ...(llmApiKey ? { llmApiKey } : {}),
+  ...(provider.key !== "codex" && llmBaseUrl ? { llmBaseUrl } : {}),
+  ...(provider.key !== "codex" && llmApiKey ? { llmApiKey } : {}),
+  ...(llmFallbackProvider ? { llmFallbackProvider } : {}),
+  ...(llmFallbackProvider && llmFallbackModel ? { llmFallbackModel } : {}),
+  ...(llmFallbackProvider && llmFallbackBaseUrl ? { llmFallbackBaseUrl } : {}),
+  ...(llmFallbackProvider && llmFallbackApiKey ? { llmFallbackApiKey } : {}),
   dryRun: dryRun === "true",
 };
 
@@ -353,7 +434,8 @@ Timeframe:    ${timeframe}
   Screening:   every ${screeningIntervalMin} min
   Provider:    ${provider.label.split("(")[0].trim()}
   Model:       ${llmModel}
-  Base URL:    ${llmBaseUrl}
+  ${provider.key === "codex" ? "Auth:        Codex CLI login" : `Base URL:    ${llmBaseUrl}`}
+  ${llmFallbackProvider ? `Fallback:    ${llmFallbackProvider} (${llmFallbackModel || "default"})` : "Fallback:    disabled"}
   Dry run:     ${dryRun}
 
 Run "npm start" to launch the agent.

@@ -1,8 +1,9 @@
-import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
+import { config } from "./config.js";
+import { createChatCompletion, ensureLlmProviderReady } from "./llm-provider.js";
 
 const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "update_config", "get_position_pnl", "get_my_positions", "set_position_note", "add_pool_note", "get_wallet_balance"]);
 const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "add_pool_note", "add_to_blacklist", "update_config", "get_wallet_balance", "get_my_positions"]);
@@ -65,19 +66,8 @@ function getToolsForRole(agentType, goal = "") {
 import { getWalletBalances } from "./tools/wallet.js";
 import { getMyPositions } from "./tools/dlmm.js";
 import { log } from "./logger.js";
-import { config } from "./config.js";
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
-
-// Supports OpenRouter (default) or any OpenAI-compatible local server (e.g. LM Studio)
-// To use LM Studio: set LLM_BASE_URL=http://localhost:1234/v1 and LLM_API_KEY=lm-studio in .env
-const client = new OpenAI({
-  baseURL: process.env.LLM_BASE_URL || "https://openrouter.ai/api/v1",
-  apiKey: process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY,
-  timeout: 5 * 60 * 1000,
-});
-
-const DEFAULT_MODEL = process.env.LLM_MODEL || "openrouter/healer-alpha";
 
 /**
  * Core ReAct agent loop.
@@ -87,6 +77,8 @@ const DEFAULT_MODEL = process.env.LLM_MODEL || "openrouter/healer-alpha";
  * @returns {string} - The agent's final text response
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null) {
+  await ensureLlmProviderReady();
+
   // Build dynamic system prompt with current portfolio state
   const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
   const stateSummary = getStateSummary();
@@ -120,38 +112,41 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
     log("agent", `Step ${step + 1}/${maxSteps}`);
 
     try {
-      const activeModel = model || DEFAULT_MODEL;
-
-      // Retry up to 3 times on transient provider errors (502, 503, 529)
-      const FALLBACK_MODEL = "stepfun/step-3.5-flash:free";
       let response;
-      let usedModel = activeModel;
+      let requestedModel = model;
       // Force a tool call on step 0 for action intents — prevents model from hallucinating results
       const ACTION_INTENTS = /\b(deploy|open|add liquidity|close|exit|withdraw|claim|swap|block|unblock)\b/i;
       const toolChoice = (step === 0 && agentType === "GENERAL" && ACTION_INTENTS.test(goal)) ? "required" : "auto";
 
-      for (let attempt = 0; attempt < 3; attempt++) {
-        response = await client.chat.completions.create({
-          model: usedModel,
-          messages,
-          tools: getToolsForRole(agentType, goal),
-          tool_choice: toolChoice,
-          temperature: config.llm.temperature,
-          max_tokens: maxOutputTokens ?? config.llm.maxTokens,
-        });
-        if (response.choices?.length) break;
-        const errCode = response.error?.code;
-        if (errCode === 502 || errCode === 503 || errCode === 529) {
-          const wait = (attempt + 1) * 5000;
-          if (attempt === 1 && usedModel !== FALLBACK_MODEL) {
-            usedModel = FALLBACK_MODEL;
-            log("agent", `Switching to fallback model ${FALLBACK_MODEL}`);
-          } else {
-            log("agent", `Provider error ${errCode}, retrying in ${wait / 1000}s (attempt ${attempt + 1}/3)`);
-            await new Promise((r) => setTimeout(r, wait));
-          }
-        } else {
+      const attemptCount = config.llm.provider === "codex" ? 1 : 3;
+      const FALLBACK_MODEL = "stepfun/step-3.5-flash:free";
+      for (let attempt = 0; attempt < attemptCount; attempt++) {
+        try {
+          const completion = await createChatCompletion({
+            agentType,
+            model: requestedModel,
+            messages,
+            tools: getToolsForRole(agentType, goal),
+            toolChoice,
+            temperature: config.llm.temperature,
+            maxTokens: maxOutputTokens ?? config.llm.maxTokens,
+          });
+          response = completion.response;
           break;
+        } catch (error) {
+          const statusCode = error.status ?? error.code;
+          const isRetryable = statusCode === 502 || statusCode === 503 || statusCode === 529;
+          if (!isRetryable || attempt === attemptCount - 1) throw error;
+
+          const waitMs = (attempt + 1) * 5000;
+          if (attempt === 1 && requestedModel !== FALLBACK_MODEL) {
+            requestedModel = FALLBACK_MODEL;
+            log("agent", `Switching to fallback model ${FALLBACK_MODEL}`);
+            continue;
+          }
+
+          log("agent", `Provider error ${statusCode}, retrying in ${waitMs / 1000}s (attempt ${attempt + 1}/${attemptCount})`);
+          await sleep(waitMs);
         }
       }
 

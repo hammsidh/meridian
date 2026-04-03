@@ -1,9 +1,14 @@
 {
   "preset": "custom",
   "rpcUrl": "https://pump.helius-rpc.com",
+  "llmProvider": "minimax",
   "llmBaseUrl": "",
   "llmApiKey": "",
   "llmModel": "minimax/minimax-m2.7",
+  "llmFallbackProvider": "",
+  "llmFallbackBaseUrl": "",
+  "llmFallbackApiKey": "",
+  "llmFallbackModel": "",
   "dryRun": true,
 
   "deployAmountSol": 0.5,

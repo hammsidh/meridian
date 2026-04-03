@@ -18,10 +18,16 @@ import { checkSmartWalletsOnPool } from "./smart-wallets.js";
 import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageSignals } from "./signal-tracker.js";
 import { getWeightsSummary } from "./signal-weights.js";
+import { ensureLlmProviderReady, resolveAgentModel } from "./llm-provider.js";
 
+await ensureLlmProviderReady();
 log("startup", "DLMM LP Agent starting...");
 log("startup", `Mode: ${process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE"}`);
-log("startup", `Model: ${process.env.LLM_MODEL || "hermes-3-405b"}`);
+log("startup", `LLM provider: ${config.llm.provider}`);
+log("startup", `Default general model: ${resolveAgentModel("GENERAL")}`);
+if (config.llm.fallback?.enabled) {
+  log("startup", `LLM fallback: ${config.llm.fallback.provider} (${config.llm.fallback.generalModel || config.llm.fallback.model})`);
+}
 
 const TP_PCT = config.management.takeProfitFeePct;
 const DEPLOY = config.management.deployAmountSol;

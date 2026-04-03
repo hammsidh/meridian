@@ -9,12 +9,147 @@ const u = fs.existsSync(USER_CONFIG_PATH)
   ? JSON.parse(fs.readFileSync(USER_CONFIG_PATH, "utf8"))
   : {};
 
+export const LLM_PROVIDER_DEFAULTS = Object.freeze({
+  openrouter: {
+    baseUrl: "https://openrouter.ai/api/v1",
+    models: {
+      general: "openrouter/healer-alpha",
+      management: "openrouter/healer-alpha",
+      screening: "openrouter/hunter-alpha",
+    },
+  },
+  minimax: {
+    baseUrl: "https://api.minimax.io/v1",
+    models: {
+      general: "MiniMax-Text-01",
+      management: "MiniMax-Text-01",
+      screening: "MiniMax-Text-01",
+    },
+  },
+  openai: {
+    baseUrl: "https://api.openai.com/v1",
+    models: {
+      general: "gpt-4o",
+      management: "gpt-4o",
+      screening: "gpt-4o",
+    },
+  },
+  local: {
+    baseUrl: "http://localhost:1234/v1",
+    models: {
+      general: "local-model",
+      management: "local-model",
+      screening: "local-model",
+    },
+  },
+  custom: {
+    baseUrl: "",
+    models: {
+      general: "",
+      management: "",
+      screening: "",
+    },
+  },
+  codex: {
+    baseUrl: null,
+    models: {
+      general: "gpt-5.4",
+      management: "gpt-5.4",
+      screening: "gpt-5.4",
+    },
+  },
+});
+
+function normalizeProvider(provider) {
+  return LLM_PROVIDER_DEFAULTS[provider] ? provider : "openrouter";
+}
+
+export function getProviderDefaultBaseUrl(provider) {
+  return LLM_PROVIDER_DEFAULTS[normalizeProvider(provider)].baseUrl;
+}
+
+export function getProviderDefaultModel(provider, role = "general") {
+  const defaults = LLM_PROVIDER_DEFAULTS[normalizeProvider(provider)].models;
+  return defaults[role] ?? defaults.general;
+}
+
+export function resolveLlmConfig(userConfig = {}, env = process.env) {
+  const toRoleKey = (role) => role[0].toUpperCase() + role.slice(1);
+  const provider = normalizeProvider(userConfig.llmProvider ?? env.LLM_PROVIDER ?? "openrouter");
+  const roleModel = (role) =>
+    userConfig[`${role}Model`]
+    ?? userConfig.llmModel
+    ?? env.LLM_MODEL
+    ?? getProviderDefaultModel(provider, role);
+
+  const baseUrl = provider === "codex"
+    ? null
+    : userConfig.llmBaseUrl
+      ?? env.LLM_BASE_URL
+      ?? getProviderDefaultBaseUrl(provider);
+
+  const apiKey = provider === "codex"
+    ? null
+    : userConfig.llmApiKey
+      ?? env.LLM_API_KEY
+      ?? (provider === "openrouter" ? env.OPENROUTER_API_KEY : null)
+      ?? "";
+
+  const fallbackProviderRaw = userConfig.llmFallbackProvider ?? env.LLM_FALLBACK_PROVIDER ?? null;
+  const fallbackProviderNormalized = fallbackProviderRaw ? normalizeProvider(fallbackProviderRaw) : null;
+  const fallbackEnabled = !!fallbackProviderNormalized && fallbackProviderNormalized !== provider;
+
+  const fallbackRoleModel = (role) =>
+    userConfig[`llmFallback${toRoleKey(role)}Model`]
+    ?? userConfig.llmFallbackModel
+    ?? env[`LLM_FALLBACK_${role.toUpperCase()}_MODEL`]
+    ?? env.LLM_FALLBACK_MODEL
+    ?? getProviderDefaultModel(fallbackProviderNormalized || provider, role);
+
+  const fallbackBaseUrl = !fallbackEnabled || fallbackProviderNormalized === "codex"
+    ? null
+    : userConfig.llmFallbackBaseUrl
+      ?? env.LLM_FALLBACK_BASE_URL
+      ?? getProviderDefaultBaseUrl(fallbackProviderNormalized);
+
+  const fallbackApiKey = !fallbackEnabled || fallbackProviderNormalized === "codex"
+    ? null
+    : userConfig.llmFallbackApiKey
+      ?? env.LLM_FALLBACK_API_KEY
+      ?? (fallbackProviderNormalized === "openrouter" ? env.OPENROUTER_API_KEY : null)
+      ?? "";
+
+  return {
+    provider,
+    baseUrl,
+    apiKey,
+    model: userConfig.llmModel ?? env.LLM_MODEL ?? getProviderDefaultModel(provider, "general"),
+    managementModel: roleModel("management"),
+    screeningModel: roleModel("screening"),
+    generalModel: roleModel("general"),
+    fallback: {
+      enabled: fallbackEnabled,
+      provider: fallbackEnabled ? fallbackProviderNormalized : null,
+      baseUrl: fallbackBaseUrl,
+      apiKey: fallbackApiKey,
+      model: fallbackEnabled
+        ? (userConfig.llmFallbackModel ?? env.LLM_FALLBACK_MODEL ?? getProviderDefaultModel(fallbackProviderNormalized, "general"))
+        : null,
+      managementModel: fallbackEnabled ? fallbackRoleModel("management") : null,
+      screeningModel: fallbackEnabled ? fallbackRoleModel("screening") : null,
+      generalModel: fallbackEnabled ? fallbackRoleModel("general") : null,
+    },
+  };
+}
+
+const llmConfig = resolveLlmConfig(u);
+
 // Apply wallet/RPC from user-config if not already in env
 if (u.rpcUrl)    process.env.RPC_URL            ||= u.rpcUrl;
 if (u.walletKey) process.env.WALLET_PRIVATE_KEY ||= u.walletKey;
 if (u.llmModel)  process.env.LLM_MODEL          ||= u.llmModel;
-if (u.llmBaseUrl) process.env.LLM_BASE_URL      ||= u.llmBaseUrl;
-if (u.llmApiKey)  process.env.LLM_API_KEY       ||= u.llmApiKey;
+if (llmConfig.baseUrl) process.env.LLM_BASE_URL ||= llmConfig.baseUrl;
+if (llmConfig.apiKey)  process.env.LLM_API_KEY  ||= llmConfig.apiKey;
 if (u.dryRun !== undefined) process.env.DRY_RUN ||= String(u.dryRun);
 
 export const config = {
@@ -86,12 +221,17 @@ export const config = {
 
   // ─── LLM Settings ──────────────────────
   llm: {
+    provider: llmConfig.provider,
+    model: llmConfig.model,
+    baseUrl: llmConfig.baseUrl,
+    apiKey: llmConfig.apiKey,
+    fallback: llmConfig.fallback,
     temperature: u.temperature ?? 0.373,
     maxTokens:   u.maxTokens   ?? 4096,
     maxSteps:    u.maxSteps    ?? 20,
-    managementModel: u.managementModel ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
-    screeningModel:  u.screeningModel  ?? process.env.LLM_MODEL ?? "openrouter/hunter-alpha",
-    generalModel:    u.generalModel    ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
+    managementModel: llmConfig.managementModel,
+    screeningModel:  llmConfig.screeningModel,
+    generalModel:    llmConfig.generalModel,
   },
 
   // ─── Darwinian Signal Weighting ───────
@@ -166,4 +306,3 @@ export function reloadScreeningThresholds() {
     if (fresh.maxBotHoldersPct  != null) s.maxBotHoldersPct = fresh.maxBotHoldersPct;
   } catch { /* ignore */ }
 }
-

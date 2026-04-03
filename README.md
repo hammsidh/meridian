@@ -32,14 +32,17 @@ A third **health check** runs hourly to summarize portfolio state.
 - Wallet RPC — SOL and token balances
 - Pool screening API — fee/TVL ratios, volume, organic scores, holder counts
 
-Agents are powered via **OpenRouter** and can be swapped for any compatible model by changing `managementModel` / `screeningModel` in `user-config.json`.
+Agents can use **OpenRouter**, other OpenAI-compatible providers, or the official **Codex CLI**. Change `llmProvider`, `llmModel`, and the per-role model overrides in `user-config.json`.
 
 ---
 
 ## Requirements
 
 - Node.js 18+
-- [OpenRouter](https://openrouter.ai) API key
+- One LLM provider:
+  - [OpenRouter](https://openrouter.ai) API key, or
+  - another OpenAI-compatible endpoint, or
+  - the `codex` CLI with an active `codex login`
 - Solana wallet (base58 private key)
 - Telegram bot token (optional, for notifications)
 
@@ -63,12 +66,16 @@ npm install
 **3. Create `.env`**
 
 ```env
-OPENROUTER_API_KEY=sk-or-...
+OPENROUTER_API_KEY=sk-or-...           # for OpenRouter
 WALLET_PRIVATE_KEY=your_base58_private_key
 HELIUS_API_KEY=your_helius_key         # for wallet balance lookups
 TELEGRAM_BOT_TOKEN=123456:ABC...       # optional
 LPAGENT_API_KEY=lpagent_...            # optional, for study_top_lpers / get_top_lpers
 DRY_RUN=true                           # set false for live trading
+
+# Optional: OpenAI-compatible local/custom provider
+# LLM_BASE_URL=http://localhost:1234/v1
+# LLM_API_KEY=lm-studio
 ```
 
 > **RPC**: defaults to `https://pump.helius-rpc.com` (no key needed). Override with `RPC_URL=` in `.env`.
@@ -99,6 +106,11 @@ All fields are optional — defaults shown. Edit `user-config.json`.
 | `walletKey` | — | Base58-encoded private key of the trading wallet |
 | `rpcUrl` | — | Solana RPC endpoint URL |
 | `dryRun` | `true` | Simulate all transactions without submitting |
+| `llmProvider` | `openrouter` | `openrouter`, `openai`, `minimax`, `local`, `custom`, or `codex` |
+| `llmModel` | provider default | Global model fallback used when a per-role model is not set |
+| `llmFallbackProvider` | `""` | Optional fallback provider used when primary `codex` hits rate limits |
+| `llmFallbackModel` | `""` | Optional fallback model (if empty, provider default is used) |
+| `llmFallbackBaseUrl` | `""` | Optional fallback base URL for `local`/`custom` providers |
 | `deployAmountSol` | `0.5` | SOL to deploy per new position |
 | `maxPositions` | `3` | Maximum concurrent open positions |
 | `minSolToOpen` | `0.07` | Minimum wallet SOL balance before opening a new position |
@@ -116,6 +128,8 @@ All fields are optional — defaults shown. Edit `user-config.json`.
 | `category` | `trending` | Pool category filter for screening |
 | `takeProfitFeePct` | `5` | Close position when unclaimed fees reach this % of deployed capital |
 | `outOfRangeWaitMinutes` | `30` | Minutes a position can be out of range before alerting / acting |
+
+If `llmProvider` is `codex`, Meridian validates `codex login status` at setup and startup. It does not store ChatGPT session tokens in `user-config.json`. If `llmFallbackProvider` is set, Meridian auto-falls back to that provider when Codex returns rate-limit errors.
 
 ---
 
